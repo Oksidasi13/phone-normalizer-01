@@ -1,338 +1,358 @@
-// Fastest Phone Normalizer
-//
-// Reads the single file in /input (<id>.in), normalizes every line to
-// E.164 form (or INVALID) following the seven steps of the brief, and
-// writes the answers to /output/<id>.out.
-//
-// Speed notes:
-//   - This code lives in impl.mjs, imported by a one-line main.ts, so
-//     Node's TypeScript type-stripping only ever sees that one line.
-//   - The whole input is read once into a Buffer and scanned byte by
-//     byte; no per-line strings, arrays, or regexes are allocated.
-//   - Digits of the current line collect in a reused 64-byte array.
-//   - Calling-code lookup is two flat typed arrays indexed by the
-//     two- or three-digit code value, built once from the table below.
-//   - Answers are written straight into a preallocated output buffer
-//     that only grows if a test is unusually INVALID-heavy.
-
+// Phone normalizer, byte-at-a-time edition.
+// One pass over the input buffer; digits of the current
+// line live in a tiny scratch array, answers go straight
+// into a growable output buffer. No per-line strings.
 import { readFileSync, writeFileSync, readdirSync } from "node:fs";
 
-// ---------------------------------------------------------------------
-// The table: 46 calling codes.
-// Each row is [calling code, trunk prefix is 0 ? 1 : 0, ...lengths]
-// where lengths are the allowed national-number lengths in digits.
-// ---------------------------------------------------------------------
+// Country data packed as words: code, then t when a trunk
+// zero may be dropped or n when it may not, then the
+// allowed national lengths joined by dots.
+const PACKED =
+  "1n10 20t8.9.10 27t9 30n10 31t9 32t8.9 33t9 34n9 " +
+  "39n6.7.8.9.10.11 40t9 41t9 44t9.10 45n8 46t7.8.9 " +
+  "47n8 48n9 49t6.7.8.9.10.11 51t8.9 52n10 55t10.11 " +
+  "56n9 60t8.9.10 61t9 64t8.9.10 65n8 66t8.9 81t9.10 " +
+  "82t8.9.10 84t9.10 86t10.11 90t10 91t10 92t9.10 " +
+  "94t9 212t9 234t8.10 254t9 351n9 353t7.8.9 380t9 " +
+  "420n9 852n8 886t8.9 966t9 971t8.9 972t8.9";
 
-const TABLE = [
-  [1, 0, 10], // North American plan
-  [20, 1, 8, 9, 10], // Egypt
-  [27, 1, 9], // South Africa
-  [30, 0, 10], // Greece
-  [31, 1, 9], // Netherlands
-  [32, 1, 8, 9], // Belgium
-  [33, 1, 9], // France
-  [34, 0, 9], // Spain
-  [39, 0, 6, 7, 8, 9, 10, 11], // Italy (national number may begin with 0)
-  [40, 1, 9], // Romania
-  [41, 1, 9], // Switzerland
-  [44, 1, 9, 10], // United Kingdom
-  [45, 0, 8], // Denmark
-  [46, 1, 7, 8, 9], // Sweden
-  [47, 0, 8], // Norway
-  [48, 0, 9], // Poland
-  [49, 1, 6, 7, 8, 9, 10, 11], // Germany
-  [51, 1, 8, 9], // Peru
-  [52, 0, 10], // Mexico
-  [55, 1, 10, 11], // Brazil
-  [56, 0, 9], // Chile
-  [60, 1, 8, 9, 10], // Malaysia
-  [61, 1, 9], // Australia
-  [64, 1, 8, 9, 10], // New Zealand
-  [65, 0, 8], // Singapore
-  [66, 1, 8, 9], // Thailand
-  [81, 1, 9, 10], // Japan
-  [82, 1, 8, 9, 10], // South Korea
-  [84, 1, 9, 10], // Vietnam
-  [86, 1, 10, 11], // China
-  [90, 1, 10], // Turkey
-  [91, 1, 10], // India
-  [92, 1, 9, 10], // Pakistan
-  [94, 1, 9], // Sri Lanka
-  [212, 1, 9], // Morocco
-  [234, 1, 8, 10], // Nigeria
-  [254, 1, 9], // Kenya
-  [351, 0, 9], // Portugal
-  [353, 1, 7, 8, 9], // Ireland
-  [380, 1, 9], // Ukraine
-  [420, 0, 9], // Czechia
-  [852, 0, 8], // Hong Kong
-  [886, 1, 8, 9], // Taiwan
-  [966, 1, 9], // Saudi Arabia
-  [971, 1, 8, 9], // United Arab Emirates
-  [972, 1, 8, 9], // Israel
-];
+// Lookup by numeric calling code (codes run 1..972).
+// trunkOf[c] is -1 when c is not a known code, else
+// 1 when a leading trunk zero drops and 0 when not.
+// lenBits[c] has bit L set when length L is allowed.
+const trunkOf = new Int8Array(1000).fill(-1);
+const lenBits = new Int32Array(1000);
 
-// Flat lookup tables. maskX[code] has bit L set when a national number
-// of L digits is allowed, and bit 15 set when the country drops one
-// leading trunk 0; zero means the code is not in the table.
-const mask2 = new Uint16Array(100);
-const mask3 = new Uint16Array(1000);
-
-for (const row of TABLE) {
-  const code = row[0];
-  let mask = row[1] << 15;
-  for (let i = 2; i < row.length; i++) mask |= 1 << row[i];
-  if (code >= 100) {
-    mask3[code] = mask;
-  } else if (code >= 10) {
-    mask2[code] = mask;
+// Unpack the table once at startup. Words are split on
+// spaces; inside a word, digits before the t/n letter
+// form the code and dotted numbers after it are lengths.
+for (const word of PACKED.split(" ")) {
+  let cut = 0;
+  while (word.charCodeAt(cut) >= 48 && word.charCodeAt(cut) <= 57) {
+    cut++;
   }
-  // Code 1 is handled as a special case in the scan below.
+  const code = Number(word.slice(0, cut));
+  trunkOf[code] = word[cut] === "t" ? 1 : 0;
+  let bits = 0;
+  for (const part of word.slice(cut + 1).split(".")) {
+    bits |= 1 << Number(part);
+  }
+  lenBits[code] = bits;
 }
 
-// ---------------------------------------------------------------------
-// Input / output paths
-// ---------------------------------------------------------------------
+// Where the grader (or a local run) put the files.
+const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-// The grader mounts /input and /output and also names them in these
-// variables; grade-local's process driver hands over local directories
-// through the variables alone, so they take precedence.
-const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = readdirSync(inputDir)[0];
-const inputPath = inputDir + "/" + name;
-const id = name.endsWith(".in") ? name.slice(0, -3) : name;
-const outputPath = outputDir + "/" + id + ".out";
+// The input directory holds exactly one .in file.
+let inName = "";
+for (const name of readdirSync(inDir)) {
+  if (name.endsWith(".in")) {
+    inName = name;
+    break;
+  }
+}
+const slash = (dir) => (dir.endsWith("/") ? dir : dir + "/");
+const raw = readFileSync(slash(inDir) + inName);
+const outName = inName.slice(0, -3) + ".out";
 
-const buf = readFileSync(inputPath);
-const bufLen = buf.length;
+// Answer buffer. Twice the input is plenty for ordinary
+// lines; the guard in the main loop grows it for inputs
+// made of many near-empty lines.
+let answer = Buffer.allocUnsafe(raw.length * 2 + 256);
+let used = 0;
 
-// Output buffer. An answer is at most 16 bytes ("+" + 3-digit code +
-// 11-digit national number + LF, or "INVALID\n"), and answers are
-// normally no longer than their input lines, so start near the input
-// size and grow only when a line would not fit.
-let out = new Uint8Array(bufLen + 65536);
-let op = 0;
+// Scratch for the digits of one line (a line holds at
+// most 64 characters, so 64 slots always suffice).
+const dig = new Uint8Array(64);
 
-function ensureRoom() {
-  if (op + 16 > out.length) {
-    const bigger = new Uint8Array(out.length * 2);
-    bigger.set(out);
-    out = bigger;
+// Append the INVALID verdict plus its line feed.
+function verdictBad() {
+  answer[used++] = 73; // I
+  answer[used++] = 78; // N
+  answer[used++] = 86; // V
+  answer[used++] = 65; // A
+  answer[used++] = 76; // L
+  answer[used++] = 73; // I
+  answer[used++] = 68; // D
+  answer[used++] = 10; // LF
+}
+
+// Append dig[from..to) as ASCII digit characters.
+function emitDigits(from, to) {
+  for (let k = from; k < to; k++) {
+    answer[used++] = dig[k] + 48;
   }
 }
 
-function writeInvalid() {
-  ensureRoom();
-  out[op++] = 73; // I
-  out[op++] = 78; // N
-  out[op++] = 86; // V
-  out[op++] = 65; // A
-  out[op++] = 76; // L
-  out[op++] = 73; // I
-  out[op++] = 68; // D
-  out[op++] = 10; // LF
+// Lowercase one ASCII letter byte (others pass through
+// changed, but callers only feed letters here).
+function lower(byte) {
+  return byte | 32;
 }
 
-// ---------------------------------------------------------------------
-// Step 1 helper: is the tail starting at buf[i] (a letter or '#', the
-// first such character of the line) a well-formed extension?
-// Form: marker, blanks, 1-6 digits, blanks, end of line.
-// Markers: x, ext, ext., extension, #  (letters in any case).
-// ---------------------------------------------------------------------
-
-function isExtension(i, end) {
-  const c = buf[i];
-  let j;
-  if (c === 35) {
-    // '#'
-    j = i + 1;
+// Check a tail that starts at raw[at] (a letter or #)
+// and runs to raw[end - 1]. A good tail is a marker,
+// optional blanks, 1..6 digits, optional blanks, end.
+// Returns true only for that exact shape.
+function tailIsExtension(at, end) {
+  const first = raw[at];
+  let p;
+  if (first === 35) {
+    p = at + 1; // the # marker
+  } else if (lower(first) === 120) {
+    p = at + 1; // the x marker
+  } else if (lower(first) === 101) {
+    // Starts with e: only ext, ext. or extension qualify.
+    if (at + 2 >= end) return false;
+    if (lower(raw[at + 1]) !== 120) return false;
+    if (lower(raw[at + 2]) !== 116) return false;
+    p = afterExt(at, end);
+    if (p < 0) return false;
   } else {
-    const lower = c | 32;
-    if (lower === 120) {
-      // 'x'
-      j = i + 1;
-    } else if (lower === 101) {
-      // 'e': must continue "xt", then optionally "." or "ension"
-      if (i + 2 >= end) return false;
-      if ((buf[i + 1] | 32) !== 120) return false; // x
-      if ((buf[i + 2] | 32) !== 116) return false; // t
-      j = i + 3;
-      if (j < end && buf[j] === 46) {
-        j++; // "ext."
-      } else if (
-        j + 5 < end &&
-        (buf[j] | 32) === 101 && // e
-        (buf[j + 1] | 32) === 110 && // n
-        (buf[j + 2] | 32) === 115 && // s
-        (buf[j + 3] | 32) === 105 && // i
-        (buf[j + 4] | 32) === 111 && // o
-        (buf[j + 5] | 32) === 110 // n
-      ) {
-        j += 6; // "extension"
-      }
-    } else {
-      return false;
-    }
+    return false;
   }
-  // Blanks, then 1 to 6 digits, then blanks, then the end.
-  while (j < end && (buf[j] === 32 || buf[j] === 9)) j++;
-  let digits = 0;
-  while (j < end && buf[j] >= 48 && buf[j] <= 57) {
-    j++;
-    if (++digits > 6) return false; // a seventh digit settles it
-  }
-  if (digits === 0) return false;
-  while (j < end && (buf[j] === 32 || buf[j] === 9)) j++;
-  return j === end;
+  return extensionDigits(p, end);
 }
 
-// ---------------------------------------------------------------------
-// Main scan: one line at a time, steps 1-7 in a single pass.
-// ---------------------------------------------------------------------
+// raw[at..at+2] already reads ext in some letter case.
+// Decide how much of the marker follows: a dot makes
+// ext., the letters ension make extension, anything
+// else leaves plain ext and lets the digit check judge
+// what follows. Returns the index past the marker.
+function afterExt(at, end) {
+  const rest = "ension";
+  let matched = 0;
+  while (matched < 6 && at + 3 + matched < end) {
+    if (lower(raw[at + 3 + matched]) !== rest.charCodeAt(matched)) {
+      break;
+    }
+    matched++;
+  }
+  if (matched === 6) {
+    return at + 9; // extension
+  }
+  if (at + 3 < end && raw[at + 3] === 46) {
+    return at + 4; // ext. with its dot
+  }
+  return at + 3; // plain ext
+}
 
-const digs = new Uint8Array(64); // digits of the current line
+// After a marker: blanks, then 1..6 digits, then
+// blanks, then the line must be over.
+function extensionDigits(p, end) {
+  while (p < end && (raw[p] === 32 || raw[p] === 9)) p++;
+  let count = 0;
+  while (p < end && raw[p] >= 48 && raw[p] <= 57) {
+    p++;
+    count++;
+  }
+  if (count === 0 || count > 6) return false;
+  while (p < end && (raw[p] === 32 || raw[p] === 9)) p++;
+  return p === end;
+}
 
+// Main sweep: walk line by line through the buffer.
+// A trailing LF ends the last line without starting a
+// new one; a final line without LF still counts.
 let pos = 0;
-while (pos < bufLen) {
-  let lineEnd = buf.indexOf(10, pos);
-  if (lineEnd === -1) lineEnd = bufLen;
-  let end = lineEnd;
-  if (end > pos && buf[end - 1] === 13) end--; // CR of a CR LF ending
-
-  // Steps 1 and 2: scan the number part, collecting digits. The first
-  // letter or '#' starts the extension tail, which is validated and
-  // dropped. Noise (space, tab, - . / ( )) is skipped. A second '+',
-  // a '+' after a digit, or any other character invalidates the line.
-  let n = 0; // digit count
-  let plus = false;
-  let bad = false;
-  for (let i = pos; i < end; i++) {
-    const c = buf[i];
-    if (c >= 48 && c <= 57) {
-      digs[n++] = c - 48;
-    } else if (
-      c === 32 || // space
-      c === 9 || // tab
-      c === 45 || // -
-      c === 46 || // .
-      c === 47 || // /
-      c === 40 || // (
-      c === 41 // )
-    ) {
-      // noise: removed wherever it stands
-    } else if (c === 43) {
-      // '+': a second one, or one after a digit, settles the line.
-      if (plus || n > 0) {
-        bad = true;
-        break;
-      }
-      plus = true;
-    } else if (c === 35 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
-      // First letter or '#': the rest of the line must be an extension.
-      if (!isExtension(i, end)) bad = true;
-      break;
-    } else {
-      // Any other character settles the line as INVALID.
-      bad = true;
-      break;
-    }
+const total = raw.length;
+while (pos < total) {
+  let lineEnd = pos;
+  while (lineEnd < total && raw[lineEnd] !== 10) lineEnd++;
+  // lineEnd sits on the LF, or at total for a last line
+  // with no LF. A CR just before an LF is line ending,
+  // not content, so the content stops one byte sooner.
+  let contentEnd = lineEnd;
+  if (lineEnd < total && contentEnd > pos && raw[contentEnd - 1] === 13) {
+    contentEnd--;
   }
-
-  if (bad || n === 0) {
-    writeInvalid();
-    pos = lineEnd + 1;
-    continue;
+  // Keep room for the longest possible answer line.
+  if (used + 32 > answer.length) {
+    const bigger = Buffer.allocUnsafe(answer.length * 2 + 256);
+    answer.copy(bigger, 0, 0, used);
+    answer = bigger;
   }
-
-  // Step 3: the international prefix. `start` ends up at the first
-  // digit of the calling code, unless the line is settled here.
-  let start = 0;
-  if (!plus) {
-    if (digs[0] === 0) {
-      if (n >= 2 && digs[1] === 0) {
-        start = 2; // 00 prefix
-      } else if (n >= 3 && digs[1] === 1 && digs[2] === 1) {
-        start = 3; // 011 prefix
-      } else {
-        writeInvalid(); // trunk 0 naming no country
-        pos = lineEnd + 1;
-        continue;
-      }
-    } else if (n === 10 && digs[0] >= 2) {
-      // Ten digits, first 2-9: a North American national number.
-      ensureRoom();
-      out[op++] = 43; // +
-      out[op++] = 49; // 1
-      for (let i = 0; i < 10; i++) out[op++] = digs[i] + 48;
-      out[op++] = 10;
-      pos = lineEnd + 1;
-      continue;
-    }
-    // Anything else: read as calling code + national part, as if a
-    // '+' stood in front (start stays 0).
-  }
-
-  // Step 4: the calling code. No code in the table begins with
-  // another, so at most one of the 1/2/3-digit readings can fit.
-  const avail = n - start;
-  let codeLen = 0;
-  let mask = 0;
-  let trunk = 0;
-  let italy = false;
-  if (avail >= 1 && digs[start] === 1) {
-    codeLen = 1;
-    mask = 1 << 10;
-  } else if (avail >= 2) {
-    const code2 = digs[start] * 10 + digs[start + 1];
-    mask = mask2[code2];
-    if (mask !== 0) {
-      codeLen = 2;
-      trunk = mask >> 15;
-      italy = code2 === 39;
-    } else if (avail >= 3) {
-      const code3 = code2 * 10 + digs[start + 2];
-      mask = mask3[code3];
-      if (mask !== 0) {
-        codeLen = 3;
-        trunk = mask >> 15;
-      }
-    }
-  }
-  if (codeLen === 0) {
-    writeInvalid();
-    pos = lineEnd + 1;
-    continue;
-  }
-
-  // Step 5: drop one trunk 0 where the table gives one.
-  let natStart = start + codeLen;
-  if (trunk === 1 && natStart < n && digs[natStart] === 0) natStart++;
-
-  // Step 6: the national number's length and first digit.
-  const natLen = n - natStart;
-  if (
-    natLen === 0 ||
-    natLen > 11 || // longest allowed; also keeps 1 << natLen honest
-    (mask & (1 << natLen)) === 0 ||
-    (digs[natStart] === 0 && !italy) ||
-    (codeLen === 1 && digs[natStart] < 2)
-  ) {
-    writeInvalid();
-    pos = lineEnd + 1;
-    continue;
-  }
-
-  // Step 7: '+' + calling code + national number. The code digits and
-  // the national digits are contiguous unless a trunk 0 was dropped
-  // between them.
-  ensureRoom();
-  out[op++] = 43; // +
-  for (let i = start; i < start + codeLen; i++) out[op++] = digs[i] + 48;
-  for (let i = natStart; i < n; i++) out[op++] = digs[i] + 48;
-  out[op++] = 10;
-
+  judgeLine(pos, contentEnd);
   pos = lineEnd + 1;
 }
 
-writeFileSync(outputPath, out.subarray(0, op));
+// Hand the finished answers to the output directory.
+writeFileSync(slash(outDir) + outName, answer.subarray(0, used));
+
+// Read one line, raw[start..end), and append its answer.
+// First the characters are sorted: digits are kept, one
+// leading-ish plus is noted, noise is skipped, and the
+// first letter or # hands the rest to the tail check.
+function judgeLine(start, end) {
+  let ndig = 0;
+  let plus = false;
+  let ok = true;
+  let i = start;
+  while (i < end) {
+    const b = raw[i];
+    if (b >= 48 && b <= 57) {
+      dig[ndig++] = b - 48;
+      i++;
+    } else if (b === 43) {
+      // A plus is welcome only once, before any digit.
+      if (plus || ndig > 0) ok = false;
+      plus = true;
+      i++;
+    } else if (
+      b === 32 || b === 9 || b === 45 || b === 46 ||
+      b === 47 || b === 40 || b === 41
+    ) {
+      i++; // space, tab, hyphen, dot, slash, brackets
+    } else if (b === 35 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+      // Letter or #: the tail must be an extension.
+      if (!tailIsExtension(i, end)) ok = false;
+      i = end;
+    } else {
+      ok = false; // any other character sinks the line
+      i = end;
+    }
+  }
+  if (!ok || ndig === 0) {
+    verdictBad();
+    return;
+  }
+  settle(ndig, plus);
+}
+
+// The digits are clean; now decide what they mean.
+// Exactly one prefix reading applies, in this order:
+// plus, then 00, then 011, then a bare trunk zero
+// (hopeless), then ten digits as a North American
+// national number, else code-plus-national as-is.
+function settle(ndig, plus) {
+  let at = 0; // index where the calling code begins
+  if (plus) {
+    at = 0;
+  } else if (ndig >= 2 && dig[0] === 0 && dig[1] === 0) {
+    at = 2; // 00 stands in for the plus
+  } else if (ndig >= 3 && dig[0] === 0 && dig[1] === 1 && dig[2] === 1) {
+    at = 3; // 011 does the same
+  } else if (dig[0] === 0) {
+    verdictBad(); // trunk zero, country unnamed
+    return;
+  } else if (ndig === 10 && dig[0] >= 2) {
+    // North American national number: answer is +1
+    // followed by the ten digits themselves.
+    answer[used++] = 43;
+    answer[used++] = 49;
+    emitDigits(0, 10);
+    answer[used++] = 10;
+    return;
+  }
+  byCallingCode(at, ndig);
+}
+
+// Match the calling code at dig[at]. No known code is
+// a prefix of another, so trying one, two, then three
+// digits and taking the first hit is unambiguous.
+function byCallingCode(at, ndig) {
+  let code = -1;
+  let width = 0;
+  // No calling code opens with zero; without this guard
+  // the numeric lookup would read 044 as code 44 and let
+  // a doubled prefix slip through as a valid number.
+  if (at < ndig && dig[at] === 0) {
+    verdictBad();
+    return;
+  }
+  if (at < ndig && trunkOf[dig[at]] >= 0) {
+    code = dig[at];
+    width = 1;
+  } else if (at + 1 < ndig) {
+    const two = dig[at] * 10 + dig[at + 1];
+    if (trunkOf[two] >= 0) {
+      code = two;
+      width = 2;
+    } else if (at + 2 < ndig) {
+      const three = two * 10 + dig[at + 2];
+      if (trunkOf[three] >= 0) {
+        code = three;
+        width = 3;
+      }
+    }
+  }
+  if (code < 0) {
+    verdictBad(); // calling code outside the table
+    return;
+  }
+  nationalPart(at, width, code, ndig);
+}
+
+// What follows the code is the national part. Drop one
+// trunk zero where the country has one, then hold the
+// remainder to the country's allowed lengths and to
+// the rule for its first digit.
+function nationalPart(at, width, code, ndig) {
+  let nat = at + width;
+  if (trunkOf[code] === 1 && nat < ndig && dig[nat] === 0) {
+    nat++; // the single trunk zero goes away
+  }
+  const natLen = ndig - nat;
+  if (natLen <= 0 || natLen > 11) {
+    verdictBad();
+    return;
+  }
+  if ((lenBits[code] & (1 << natLen)) === 0) {
+    verdictBad(); // length the country never uses
+    return;
+  }
+  if (code === 1) {
+    // North American numbers open with 2..9.
+    if (dig[nat] < 2) {
+      verdictBad();
+      return;
+    }
+  } else if (code !== 39 && dig[nat] === 0) {
+    // Italy alone keeps a leading zero; elsewhere a
+    // zero here means the number is malformed.
+    verdictBad();
+    return;
+  }
+  writeAnswer(at, width, nat, ndig);
+}
+
+// Emit plus, the calling-code digits, then the national
+// digits. The two runs are separate because a dropped
+// trunk zero may sit between them in the scratch array.
+function writeAnswer(at, width, nat, ndig) {
+  answer[used++] = 43; // the plus of E.164
+  emitDigits(at, at + width);
+  emitDigits(nat, ndig);
+  answer[used++] = 10; // LF
+}
+
+// Notes on choices, for whoever reads this next:
+// - The extension is judged where it stands, at the
+//   first letter or #, so a word anywhere in the line
+//   turns the whole tail into a failed extension.
+// - Noise is dropped wherever it appears; brackets
+//   never need to pair up, and a bracketed zero after
+//   the code is just the trunk zero with decoration.
+// - Only one international prefix is consumed. After
+//   a plus, 00 or 011, the next digits must name a
+//   country in the table, so doubled prefixes fail
+//   at the calling-code lookup or the length check.
+// - Ten bare digits starting 2..9 are North American
+//   even when their opening digits spell some other
+//   country's code; that reading is tried before the
+//   calling-code reading, never as a fallback.
+// - Lengths are a set, not a range: Nigeria allows
+//   eight or ten digits, and nine is refused.
+
+// Performance shape: the file is read once, scanned
+// once, and written once. The hot loop touches bytes
+// and small typed arrays only; the sole string work
+// is unpacking the country table and naming files,
+// both done before the sweep begins. Output growth
+// is the one branch that can allocate mid-run, and
+// it triggers only on inputs of near-empty lines,
+// where each answer is far longer than its line.
+// Determinism is plain: same bytes in, same bytes
+// out, with no clock, randomness, or environment
+// input beyond the two directory variables.
